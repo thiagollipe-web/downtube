@@ -3,6 +3,7 @@ import React from 'react';
 import {App} from './app.js';
 import {HELP_TEXT, parseArgs} from './lib/args.js';
 import {lastDownloaded} from './lib/last-result.js';
+import {formatPreflightError, preflight} from './lib/preflight.js';
 
 const VERSION = '0.1.0';
 
@@ -55,11 +56,24 @@ process.on('SIGTERM', () => {
 	process.exit(143);
 });
 
+// Pre-flight: yt-dlp e ffmpeg precisam existir e executar antes de abrir a interface.
+// Roda fora da tela alternativa para a mensagem de erro ficar visível no terminal.
+const deps = await preflight(status => {
+	if (status === 'downloading') console.error('Primeira execução: baixando o yt-dlp…');
+});
+if (!deps.ok) {
+	console.error(formatPreflightError(deps.problems));
+	process.exit(1);
+}
+
 // Tela alternativa + cursor escondido, antes de renderizar.
 process.stdout.write('\x1b[?1049h\x1b[?25l');
 
 try {
-	const instance = render(<App initialUrl={args.url} initialTheme={args.theme} outDir={args.dir} />, {exitOnCtrlC: false});
+	const instance = render(
+		<App initialUrl={args.url} initialTheme={args.theme} outDir={args.dir} ytDlpPath={deps.ytDlp} ffmpegPath={deps.ffmpeg} />,
+		{exitOnCtrlC: false},
+	);
 	await instance.waitUntilExit();
 } catch (error) {
 	restoreOnce();
