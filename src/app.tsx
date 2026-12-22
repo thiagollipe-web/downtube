@@ -70,7 +70,20 @@ const FOOTER_HINTS: Record<Phase, string> = {
 	error: 'Enter volta · Esc sai',
 };
 
-export function App({initialUrl, initialTheme, outDir}: {initialUrl?: string; initialTheme: ThemeName; outDir?: string}): React.JSX.Element {
+export function App({
+	initialUrl,
+	initialTheme,
+	outDir,
+	ytDlpPath,
+	ffmpegPath,
+}: {
+	initialUrl?: string;
+	initialTheme: ThemeName;
+	outDir?: string;
+	/** Já validado pelo pre-flight do cli.tsx; sem ele, o App procura sozinho. */
+	ytDlpPath?: string;
+	ffmpegPath?: string;
+}): React.JSX.Element {
 	const {exit} = useApp();
 	const {stdout} = useStdout();
 	const [theme, setTheme] = useState<ThemeName>(initialTheme);
@@ -136,13 +149,15 @@ export function App({initialUrl, initialTheme, outDir}: {initialUrl?: string; in
 
 	const bootstrap = useCallback(async () => {
 		try {
-			const bin = await ensureYtDlp(status => {
-				if (status === 'downloading') {
-					setBootstrapNote('Primeira execução: baixando o yt-dlp…');
-				}
-			});
+			const bin =
+				ytDlpPath ??
+				(await ensureYtDlp(status => {
+					if (status === 'downloading') {
+						setBootstrapNote('Primeira execução: baixando o yt-dlp…');
+					}
+				}));
 			ytDlpRef.current = bin;
-			ffmpegRef.current = await resolveFfmpeg();
+			ffmpegRef.current = ffmpegPath ?? (await resolveFfmpeg());
 			outDirRef.current = await resolveDownloadsDir(outDirArgRef.current);
 			setOutDirLabel(outDirRef.current);
 			const firstUrl = initialUrlRef.current;
@@ -157,7 +172,7 @@ export function App({initialUrl, initialTheme, outDir}: {initialUrl?: string; in
 			setErrorMsg(error instanceof Error ? error.message : 'Falha ao preparar o yt-dlp.');
 			setPhase('error');
 		}
-	}, [startProbe]);
+	}, [startProbe, ytDlpPath, ffmpegPath]);
 
 	useEffect(() => {
 		void bootstrap();

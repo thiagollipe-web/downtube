@@ -156,43 +156,131 @@ export async function ensureYtDlp(onStatus?: (status: BootstrapStatus) => void):
 	return target;
 }
 
+
+/** Tempo máximo do probe: ele só escreve no fim, então o limite é do processo inteiro. */
+export const PROBE_TIMEOUT_MS = 120_000;
+/** Tempo máximo sem nenhuma linha durante o download (conexão caída costuma travar aqui). */
+export const DOWNLOAD_STALL_MS = 120_000;
+/** Repassado ao yt-dlp: sem isto, uma conexão morta pode ficar pendurada por muito tempo. */
+const NETWORK_ARGS = ['--socket-timeout', '30'];
+const STDERR_KEEP = 8_192;
+
+/**
+ * Divide um fluxo de texto em linhas (\n, \r\n ou \r sozinho, usado nas barras de progresso).
+ * Cada fluxo precisa do seu leitor: stdout e stderr num buffer só embaralham as linhas.
+ */
+export function createLineReader(onLine: (line: string) => void): {push: (chunk: string) => void; flush: () => void} {
+	let buffer = '';
+	return {
+		push(chunk) {
+			buffer += chunk;
+			const parts = buffer.split(/\r\n|\n|\r/);
+			buffer = parts.pop() ?? '';
+			for (const line of parts) if (line) onLine(line);
+		},
+		flush() {
+			if (buffer) onLine(buffer);
+			buffer = '';
+		},
+	};
+}
+
+const ERROR_PATTERNS: Array<[RegExp, string]> = [
+	[/unsupported url|is not a valid url|invalid url|no video formats found/i, 'Link inválido ou de um site que o yt-dlp não suporta. Confira a URL.'],
+	[/video unavailable|private video|has been removed|is not available|members-only|this video is unavailable/i, 'Vídeo indisponível: removido, privado ou com restrição.'],
+	[/sign in to confirm|login required|requires authentication|use --cookies/i, 'O site exige login para este vídeo.'],
+	[/http error 429|too many requests/i, 'O site limitou as requisições (HTTP 429). Espere alguns minutos e tente de novo.'],
+	[/http error 403|forbidden/i, 'O site recusou o acesso (HTTP 403). Atualize o yt-dlp (yt-dlp -U) e tente de novo.'],
+	[/no space left on device|enospc/i, 'Sem espaço em disco na pasta de destino.'],
+	[
+		/unable to download|getaddrinfo|name or service not known|temporary failure in name resolution|timed out|connection reset|connection refused|connection aborted|network is unreachable|urlopen error|remote end closed|ssl:|eof occurred|incomplete ?read/i,
+		'Falha de conexão: verifique a internet e tente de novo.',
+	],
+];
+
+/** Traduz a saída de erro do yt-dlp (ou o fim do processo) para uma mensagem curta e acionável. */
+export function friendlyYtDlpError(stderr: string, code: number | null, signal: NodeJS.Signals | null = null): string {
+	for (const [pattern, message] of ERROR_PATTERNS) {
+		if (pattern.test(stderr)) return message;
+	}
+	if (signal) return `O yt-dlp foi interrompido (sinal ${signal}).`;
+	const lines = stderr.trim().split(/\r?\n/);
+	const errorLine = [...lines].reverse().find(line => line.startsWith('ERROR:'));
+	const detail = (errorLine ?? lines.at(-1) ?? '').replace(/^ERROR:\s*/, '').trim();
+	return detail || `O yt-dlp saiu com o código ${code}.`;
+}
+
+function appendCapped(current: string, chunk: string): string {
+	const next = current + chunk;
+	return next.length > STDERR_KEEP ? next.slice(-STDERR_KEEP) : next;
+}
+
 /** Roda `yt-dlp -J --no-playlist` e devolve o JSON do probe. */
-export function probe(url: string, ytDlp: string, signal?: AbortSignal): Promise<ProbeInfo> {
+export function probe(url: string, ytDlp: string, signal?: AbortSignal, timeoutMs = PROBE_TIMEOUT_MS): Promise<ProbeInfo> {
 	return new Promise((resolve, reject) => {
-		const child = spawn(ytDlp, ['-J', '--no-playlist', '--no-warnings', url], {
-			signal,
-			stdio: ['ignore', 'pipe', 'pipe'],
-		});
+		let child: ChildProcess;
+		try {
+			child = spawn(ytDlp, ['-J', '--no-playlist', '--no-warnings', ...NETWORK_ARGS, url], {
+				signal,
+				stdio: ['ignore', 'pipe', 'pipe'],
+				windowsHide: true,
+			});
+		} catch (error) {
+			reject(new Error(`Falha ao executar o yt-dlp: ${error instanceof Error ? error.message : String(error)}`));
+			return;
+		}
+
+		let settled = false;
+		let timedOut = false;
+		const finish = (result: {info: ProbeInfo} | {error: Error}) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			if ('info' in result) resolve(result.info);
+			else reject(result.error);
+		};
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill();
+		}, timeoutMs);
+
+		// setEncoding evita quebrar caracteres UTF-8 (títulos com acento) no meio de um chunk.
 		let stdout = '';
 		let stderr = '';
-		child.stdout.on('data', chunk => {
-			stdout += String(chunk);
+		child.stdout?.setEncoding('utf8');
+		child.stderr?.setEncoding('utf8');
+		child.stdout?.on('data', (chunk: string) => {
+			stdout += chunk;
 		});
-		child.stderr.on('data', chunk => {
-			stderr += String(chunk);
+		child.stderr?.on('data', (chunk: string) => {
+			stderr = appendCapped(stderr, chunk);
 		});
 		child.on('error', error => {
-			reject(new Error(`Falha ao executar o yt-dlp: ${error.message}`));
+			if (signal?.aborted) finish({error: new Error('Probe cancelado.')});
+			else finish({error: new Error(`Falha ao executar o yt-dlp: ${error.message}`)});
 		});
-		child.on('close', code => {
+		child.on('close', (code, exitSignal) => {
 			if (signal?.aborted) {
-				reject(new Error('Probe cancelado.'));
+				finish({error: new Error('Probe cancelado.')});
+				return;
+			}
+			if (timedOut) {
+				finish({error: new Error(`O site não respondeu em ${Math.round(timeoutMs / 1000)} s. Verifique a conexão e tente de novo.`)});
 				return;
 			}
 			if (code !== 0) {
-				const detail = stderr.trim().split('\n').pop() ?? '';
-				reject(new Error(detail || `O yt-dlp saiu com o código ${code}.`));
+				finish({error: new Error(friendlyYtDlpError(stderr, code, exitSignal))});
 				return;
 			}
 			try {
 				const parsed = JSON.parse(stdout) as ProbeInfo;
 				if (!parsed || typeof parsed.title !== 'string' || !Array.isArray(parsed.formats)) {
-					reject(new Error('O yt-dlp devolveu um resultado inválido.'));
+					finish({error: new Error('O yt-dlp devolveu um resultado inválido.')});
 					return;
 				}
-				resolve(parsed);
+				finish({info: parsed});
 			} catch {
-				reject(new Error('Não consegui ler o resultado do yt-dlp.'));
+				finish({error: new Error('Não consegui ler o resultado do yt-dlp.')});
 			}
 		});
 	});
@@ -208,6 +296,8 @@ export interface DownloadOptions {
 	ffmpegPath?: string;
 	onEvent: (event: DownloadEvent) => void;
 	signal?: AbortSignal;
+	/** Tempo sem saída até considerar a conexão parada (padrão [DOWNLOAD_STALL_MS]). */
+	stallMs?: number;
 }
 
 const PROGRESS_RE =
@@ -228,13 +318,13 @@ export function parseSpeed(text: string | undefined): number | undefined {
  * Emite eventos de progresso, de fase (download/merge/áudio) e de conclusão.
  */
 export async function download(options: DownloadOptions): Promise<{file: string}> {
-	const {ytDlp, probeJson, choice, outDir, filename, ffmpegPath, onEvent, signal} = options;
+	const {ytDlp, probeJson, choice, outDir, filename, ffmpegPath, onEvent, signal, stallMs = DOWNLOAD_STALL_MS} = options;
 	const tempDir = await mkdtemp(join(tmpdir(), 'downtube-'));
 	const infoJsonPath = join(tempDir, 'info.json');
 	await writeFile(infoJsonPath, probeJson, 'utf8');
 
 	const outputTemplate = join(outDir, `${filename}.%(ext)s`);
-	const args: string[] = ['--load-info-json', infoJsonPath, '--newline', '--no-warnings', '--progress'];
+	const args: string[] = ['--load-info-json', infoJsonPath, '--newline', '--no-warnings', '--progress', ...NETWORK_ARGS];
 	if (ffmpegPath) args.push('--ffmpeg-location', ffmpegPath);
 	if (choice.isAudio) {
 		args.push('-f', 'bestaudio/best', '-x', '--audio-format', 'mp3');
@@ -252,7 +342,7 @@ export async function download(options: DownloadOptions): Promise<{file: string}
 	return new Promise((resolve, reject) => {
 		let child: ChildProcess;
 		try {
-			child = spawn(ytDlp, args, {signal, stdio: ['ignore', 'pipe', 'pipe']});
+			child = spawn(ytDlp, args, {signal, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true});
 		} catch (error) {
 			void rm(tempDir, {force: true, recursive: true});
 			reject(error instanceof Error ? error : new Error(String(error)));
@@ -264,10 +354,25 @@ export async function download(options: DownloadOptions): Promise<{file: string}
 		let phase: 'download' | 'merge' | 'audio' = 'download';
 		let lastPercent = 0;
 		let settled = false;
+		let stderrTail = '';
+		let stalled = false;
+
+		// Vigia de inatividade: só na fase de download. Merge e conversão para mp3 rodam no
+		// ffmpeg e podem passar minutos sem imprimir nada, sem que isso seja falha.
+		let stallTimer: NodeJS.Timeout | undefined;
+		const touch = () => {
+			clearTimeout(stallTimer);
+			if (settled || phase !== 'download') return;
+			stallTimer = setTimeout(() => {
+				stalled = true;
+				child.kill();
+			}, stallMs);
+		};
 
 		const finish = (error?: Error) => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(stallTimer);
 			void rm(tempDir, {force: true, recursive: true});
 			if (error) reject(error);
 			else resolve({file: finalFile ?? destinations.at(-1) ?? join(outDir, `${filename}.${choice.ext}`)});
@@ -321,35 +426,39 @@ export async function download(options: DownloadOptions): Promise<{file: string}
 			}
 		};
 
-		let buffer = '';
-		const onData = (chunk: unknown) => {
-			buffer += String(chunk);
-			let newline = buffer.indexOf('\n');
-			while (newline >= 0) {
-				handleLine(buffer.slice(0, newline).replace(/\r$/, ''));
-				buffer = buffer.slice(newline + 1);
-				newline = buffer.indexOf('\n');
-			}
-			// Linhas de progresso terminadas em \r (sem \n).
-			const carriage = buffer.lastIndexOf('\r');
-			if (carriage >= 0) {
-				handleLine(buffer.slice(0, carriage));
-				buffer = buffer.slice(carriage + 1);
-			}
-		};
-		child.stdout?.on('data', onData);
-		child.stderr?.on('data', onData);
+		// Um leitor por fluxo: com um buffer só, pedaços de stdout e stderr se misturavam numa linha.
+		const outReader = createLineReader(handleLine);
+		const errReader = createLineReader(handleLine);
+		child.stdout?.setEncoding('utf8');
+		child.stderr?.setEncoding('utf8');
+		child.stdout?.on('data', (chunk: string) => {
+			outReader.push(chunk);
+			touch(); // depois do push: se a linha mudou a fase para merge/áudio, o vigia desliga
+		});
+		child.stderr?.on('data', (chunk: string) => {
+			stderrTail = appendCapped(stderrTail, chunk);
+			errReader.push(chunk);
+			touch();
+		});
+		touch();
 
 		child.on('error', error => {
-			finish(new Error(`Falha ao executar o yt-dlp: ${error.message}`));
+			if (signal?.aborted) finish(new Error('Download cancelado.'));
+			else finish(new Error(`Falha ao executar o yt-dlp: ${error.message}`));
 		});
-		child.on('close', code => {
+		child.on('close', (code, exitSignal) => {
+			outReader.flush();
+			errReader.flush();
 			if (signal?.aborted) {
 				finish(new Error('Download cancelado.'));
 				return;
 			}
+			if (stalled) {
+				finish(new Error(`A conexão parou: ${Math.round(stallMs / 1000)} s sem receber dados. Verifique a internet e tente de novo.`));
+				return;
+			}
 			if (code !== 0) {
-				finish(new Error(`O download falhou (código ${code}).`));
+				finish(new Error(`O download falhou: ${friendlyYtDlpError(stderrTail, code, exitSignal)}`));
 				return;
 			}
 			onEvent({type: 'progress', percent: 100, part: 1, totalParts: 1});
