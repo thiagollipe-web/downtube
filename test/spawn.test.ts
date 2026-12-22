@@ -116,4 +116,14 @@ setTimeout(() => process.exit(0), 600);`,
 		const result = await download({ytDlp: bin, probeJson: '{}', choice, outDir: dir, filename: 'v', onEvent: () => {}, stallMs: 200});
 		assert.equal(result.file, join(dir, 'v.mp4'));
 	});
+
+	it('pós-processamento silencioso (FixupM3u8) não aciona o vigia', async () => {
+		const bin = await fakeYtDlp(
+			'dl-fixup',
+			`console.log('[download] 100% of 10.00MiB');
+console.log('[FixupM3u8] Fixing MPEG-TS in MP4 container of "x.mp4"');
+setTimeout(() => process.exit(0), 600);`,
+		);
+		await download({ytDlp: bin, probeJson: '{}', choice, outDir: dir, filename: 'v', onEvent: () => {}, stallMs: 200});
+	});
 });

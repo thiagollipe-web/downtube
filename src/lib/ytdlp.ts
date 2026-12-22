@@ -302,6 +302,8 @@ export interface DownloadOptions {
 
 const PROGRESS_RE =
 	/\[download\]\s+(\d+(?:\.\d+)?)% of\s+([\d.]+[KMGT]?i?B)(?:\s+at\s+([\d.]+[KMGT]?i?B\/s))?(?:\s+ETA\s+(\d+:\d+(?::\d+)?))?/;
+/** Etapas que o yt-dlp roda no ffmpeg depois de baixar (sem tráfego de rede). */
+const POSTPROCESSOR_RE = /^\[(Fixup\w*|FFmpeg\w*|Merger|ExtractAudio|VideoConvertor|VideoRemuxer|Metadata|Embed\w+|ThumbnailsConvertor|SplitChapters|ModifyChapters)\]/;
 const SPEED_RE = /^([\d.]+)([KMGT]?i?B)\/s$/;
 
 /** Converte "1.23MiB/s" em bytes por segundo. */
@@ -356,13 +358,15 @@ export async function download(options: DownloadOptions): Promise<{file: string}
 		let settled = false;
 		let stderrTail = '';
 		let stalled = false;
+		// Pós-processamento local no ffmpeg (FixupM3u8, Metadata, EmbedThumbnail…): pode ficar calado.
+		let postprocessing = false;
 
-		// Vigia de inatividade: só na fase de download. Merge e conversão para mp3 rodam no
-		// ffmpeg e podem passar minutos sem imprimir nada, sem que isso seja falha.
+		// Vigia de inatividade: só enquanto há transferência. Merge, mp3 e os demais pós-processadores
+		// rodam no ffmpeg e podem passar minutos sem imprimir nada, sem que isso seja falha.
 		let stallTimer: NodeJS.Timeout | undefined;
 		const touch = () => {
 			clearTimeout(stallTimer);
-			if (settled || phase !== 'download') return;
+			if (settled || phase !== 'download' || postprocessing) return;
 			stallTimer = setTimeout(() => {
 				stalled = true;
 				child.kill();
@@ -379,6 +383,8 @@ export async function download(options: DownloadOptions): Promise<{file: string}
 		};
 
 		const handleLine = (line: string) => {
+			if (POSTPROCESSOR_RE.test(line)) postprocessing = true;
+			else if (line.startsWith('[download]')) postprocessing = false;
 			const destination = line.match(/\[download\] Destination: (.+)$/);
 			if (destination) {
 				const path = destination[1]!.trim();
